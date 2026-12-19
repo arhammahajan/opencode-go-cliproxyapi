@@ -73,6 +73,9 @@ type ModelRecord struct {
 	InputModes   []string
 	OutputModes  []string
 	Thinking     *pluginapi.ThinkingSupport
+	// ToolCalling reports that the catalog declares tool-call support
+	// (capabilities.tools.supported). False means undeclared, not refused.
+	ToolCalling bool
 }
 
 // UnsupportedModel is a discovered model excluded from the routable set,
@@ -108,6 +111,9 @@ type rawModel struct {
 	Limit          json.RawMessage `json:"limit"`
 	Modalities     json.RawMessage `json:"modalities"`
 	RecommendedAPI json.RawMessage `json:"recommended_api"`
+	// Capabilities carries the native reasoning/tools declarations; kept raw
+	// for the same reason as Limit (see nativeCapabilities).
+	Capabilities json.RawMessage `json:"capabilities"`
 }
 
 // rawThinking tolerantly decodes the optional per-model thinking object;
@@ -289,6 +295,8 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 		}
 		meta, metaWarns := nativeMetadata(e)
 		warns = append(warns, metaWarns...)
+		caps, capWarns := nativeCapabilities(e)
+		warns = append(warns, capWarns...)
 		display := e.DisplayName
 		if display == "" {
 			display = e.ID
@@ -303,7 +311,8 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 			OutputLimit:  meta.outputLimit,
 			InputModes:   meta.inputModes,
 			OutputModes:  meta.outputModes,
-			Thinking:     normalizeThinking(e.Thinking),
+			Thinking:     caps.thinking,
+			ToolCalling:  caps.toolCalling,
 		}
 		// With a prefix enabled, one record's PublicID can equal another
 		// record's UpstreamID (upstream "foo" and "opencode-go/foo" both

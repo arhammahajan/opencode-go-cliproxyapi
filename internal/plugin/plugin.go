@@ -416,6 +416,10 @@ func (m *Manager) handleModels() ([]byte, error) {
 	models := make([]pluginapi.ModelInfo, 0)
 	if mgr != nil {
 		for _, rec := range mgr.Models() {
+			var params []string
+			if rec.ToolCalling {
+				params = []string{"tools"}
+			}
 			models = append(models, pluginapi.ModelInfo{
 				ID:                        rec.PublicID,
 				Object:                    "model",
@@ -425,7 +429,16 @@ func (m *Manager) handleModels() ([]byte, error) {
 				MaxCompletionTokens:       rec.OutputLimit,
 				SupportedInputModalities:  rec.InputModes,
 				SupportedOutputModalities: rec.OutputModes,
+				SupportedParameters:       params,
 				Thinking:                  rec.Thinking,
+				// The adapters own reasoning translation and build upstream
+				// bodies from the original client request, so the host's
+				// thinking layer must stay hands-off. Without this flag a
+				// published Thinking makes the host validate efforts strictly
+				// and reject levels the upstream tolerates (e.g. "medium" on a
+				// model declaring low/high/max). UserDefined is the registry's
+				// documented "pass thinking through without validation" switch.
+				UserDefined: true,
 			})
 		}
 	}
