@@ -40,10 +40,24 @@ type messagesRequest struct {
 	StopSequences []string               `json:"stop_sequences,omitempty"`
 	Tools         []anthropicTool        `json:"tools,omitempty"`
 	ToolChoice    any                    `json:"tool_choice,omitempty"` // {type,name?,disable_parallel_tool_use?}
-	Thinking      *shared.ClaudeThinking `json:"thinking,omitempty"`
+	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
+	OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
 	Stream        bool                   `json:"stream,omitempty"`
 	Temperature   *float64               `json:"temperature,omitempty"`
 	TopP          *float64               `json:"top_p,omitempty"`
+}
+
+// anthropicThinking is the encoded Messages thinking control: "enabled"
+// with a budget, "adaptive" (the model sizes its own reasoning, steered by
+// output_config.effort), or "disabled".
+type anthropicThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int64  `json:"budget_tokens,omitempty"`
+}
+
+// anthropicOutputConfig carries named effort alongside adaptive thinking.
+type anthropicOutputConfig struct {
+	Effort string `json:"effort"`
 }
 
 // BuildRequest translates an inbound request body from sourceFormat
@@ -304,36 +318,82 @@ func (b *msgBuilder) flush() {
 	b.curKey = ""
 }
 
-// finalize assembles the shared envelope fields, resolves the client
-// reasoning effort to a thinking budget via the model's declared
-// capability (FR-005: unsupported levels are rejected explicitly, never
-// dropped), and encodes the request.
+// finalize assembles the shared envelope fields, maps the client reasoning
+// effort onto the Messages thinking controls via the model's declared
+// capability (applyEffort), and encodes the request.
 func finalize(req *messagesRequest, system []string, effort string, ts *pluginapi.ThinkingSupport) ([]byte, *errclass.Error) {
 	req.System = systemField(system)
 	if req.Messages == nil {
 		req.Messages = []anthropicMessage{}
 	}
 	if effort != "" {
-		budget, _ := thinking.BudgetFromEffort(effort, ts)
-		applyThinking(req, budget)
+		applyEffort(req, effort, ts)
 	}
 	b, _ := json.Marshal(req) // only marshallable composed types; cannot fail
 	return b, nil
 }
 
+// applyEffort maps a client effort onto the Messages thinking controls.
+//
+//   - "none" on a model that can switch reasoning off (ZeroAllowed) sends
+//     thinking {"type":"disabled"}. Omitting thinking is not "off": several
+//     upstreams (Qwen) reason by default.
+//   - A model that declares named effort levels takes effort as a level:
+//     thinking {"type":"adaptive"} plus output_config.effort, clamped to the
+//     nearest declared level. Current Claude models reject the legacy
+//     {"type":"enabled","budget_tokens":N} form outright, and every other
+//     Messages upstream that declares levels accepts the adaptive form.
+//     "auto" sends adaptive alone (the model picks).
+//   - Otherwise (budget-only or undeclared capability) the effort becomes
+//     an enabled thinking budget, as before.
+func applyEffort(req *messagesRequest, effort string, ts *pluginapi.ThinkingSupport) {
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "none" && ts != nil && ts.ZeroAllowed {
+		req.Thinking = &anthropicThinking{Type: "disabled"}
+		return
+	}
+	if thinking.DeclaresLevels(ts) {
+		if e == "auto" {
+			applyAdaptive(req, "")
+			return
+		}
+		level, ok := thinking.LevelFromEffort(e, ts)
+		if !ok {
+			return
+		}
+		if level == "none" {
+			req.Thinking = &anthropicThinking{Type: "disabled"}
+			return
+		}
+		applyAdaptive(req, level)
+		return
+	}
+	budget, _ := thinking.BudgetFromEffort(e, ts)
+	applyThinking(req, budget)
+}
+
+// applyAdaptive enables adaptive thinking, steered by level when non-empty,
+// and drops sampling controls, which Anthropic rejects alongside thinking.
+func applyAdaptive(req *messagesRequest, level string) {
+	req.Thinking = &anthropicThinking{Type: "adaptive"}
+	if level != "" {
+		req.OutputConfig = &anthropicOutputConfig{Effort: level}
+	}
+	req.Temperature, req.TopP = nil, nil
+}
+
 // applyThinking maps a resolved budget onto the Messages thinking field.
-// budget == 0 means reasoning off (ZeroAllowed): no thinking block, and
-// sampling controls stay intact. budget < 0 is the dynamic "auto"
-// sentinel; Anthropic has no dynamic budget field — an adaptive mode
-// would need a catalog-declared capability signal, which does not exist
-// today — so it is omitted rather than fabricated (FR-005 explicit
-// omission policy). budget > 0 enables thinking and drops sampling
-// controls, which Anthropic rejects alongside thinking.
+// budget == 0 means reasoning off but not expressible (no ZeroAllowed): no
+// thinking block, and sampling controls stay intact. budget < 0 is the
+// dynamic "auto" sentinel; without declared levels there is no signal that
+// the upstream understands adaptive thinking, so it is omitted rather than
+// fabricated (FR-005 explicit omission policy). budget > 0 enables thinking
+// and drops sampling controls, which Anthropic rejects alongside thinking.
 func applyThinking(req *messagesRequest, budget int64) {
 	if budget <= 0 {
 		return
 	}
-	req.Thinking = &shared.ClaudeThinking{Type: "enabled", BudgetTokens: budget}
+	req.Thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
 	req.Temperature, req.TopP = nil, nil
 	if req.MaxTokens <= budget {
 		req.MaxTokens = budget + 1024 // budget_tokens must be < max_tokens

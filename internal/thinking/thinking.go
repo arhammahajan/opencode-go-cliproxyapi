@@ -214,3 +214,31 @@ func SupportedLevels(ts *pluginapi.ThinkingSupport) []string {
 func defaultLevels() []string {
 	return []string{"low", "medium", "high"}
 }
+
+// DeclaresLevels reports whether ts explicitly declares at least one
+// canonical effort level (as opposed to SupportedLevels' default fallback).
+// Upstreams that declare named levels take effort as a level, not a budget.
+func DeclaresLevels(ts *pluginapi.ThinkingSupport) bool {
+	if ts == nil {
+		return false
+	}
+	for _, l := range ts.Levels {
+		if slices.Contains(CanonicalLevels, strings.ToLower(strings.TrimSpace(l))) {
+			return true
+		}
+	}
+	return false
+}
+
+// LevelFromEffort resolves a client effort to the nearest level the model
+// declares (SupportedLevels), for upstreams that take named effort. Only
+// canonical levels resolve; "auto" and unknown values report false so the
+// caller decides how to express them. The result may be "none" when the
+// model declares it and it is the nearest match.
+func LevelFromEffort(effort string, ts *pluginapi.ThinkingSupport) (string, bool) {
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if !slices.Contains(CanonicalLevels, e) {
+		return "", false
+	}
+	return clampToSupported(e, SupportedLevels(ts)), true
+}

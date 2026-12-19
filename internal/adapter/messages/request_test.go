@@ -223,8 +223,10 @@ func TestChatCompletionsDataURLImage(t *testing.T) {
 }
 
 func TestChatCompletionsThinkingBudget(t *testing.T) {
-	// Rank-based budget within [Min, Max] for a capability-aware ts.
-	ts := &pluginapi.ThinkingSupport{Min: 1024, Max: 32000, Levels: []string{"low", "medium", "high"}}
+	// Rank-based budget within [Min, Max] for a budget-only ts (no declared
+	// levels; models declaring levels take adaptive effort instead, see
+	// TestChatCompletionsAdaptiveEffort).
+	ts := &pluginapi.ThinkingSupport{Min: 1024, Max: 32000}
 	for _, effort := range []string{"low", "medium", "high"} {
 		m, eErr := chatReqTS(t, ts, `{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"`+effort+`"}`)
 		if eErr != nil {
@@ -247,18 +249,6 @@ func TestChatCompletionsThinkingBudget(t *testing.T) {
 	}
 	if m["thinking"].(map[string]any)["budget_tokens"] != float64(24576) {
 		t.Errorf("high budget = %v", m["thinking"])
-	}
-
-	// xhigh/max accepted when the model declares them.
-	declared := &pluginapi.ThinkingSupport{Max: 32000, Levels: []string{"minimal", "low", "medium", "high", "xhigh", "max"}}
-	for _, effort := range []string{"xhigh", "max"} {
-		m, eErr := chatReqTS(t, declared, `{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"`+effort+`"}`)
-		if eErr != nil {
-			t.Fatalf("%s declared: unexpected error: %v", effort, eErr)
-		}
-		if m["thinking"] == nil {
-			t.Errorf("%s declared: thinking missing", effort)
-		}
 	}
 
 	// nil ts defaults to low/medium/high with exact table values.
@@ -284,17 +274,18 @@ func TestChatCompletionsThinkingBudget(t *testing.T) {
 }
 
 func TestChatCompletionsThinkingNoneAndAuto(t *testing.T) {
-	// "none" with ZeroAllowed resolves to 0: no thinking block, sampling kept.
+	// "none" with ZeroAllowed switches reasoning off explicitly (omitting
+	// thinking is not "off": some upstreams reason by default); sampling kept.
 	ts := &pluginapi.ThinkingSupport{ZeroAllowed: true, DynamicAllowed: true}
 	m, eErr := chatReqTS(t, ts, `{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"none","temperature":0.5}`)
 	if eErr != nil {
 		t.Fatalf("unexpected error: %v", eErr)
 	}
-	if _, ok := m["thinking"]; ok {
-		t.Errorf("thinking must be omitted for zero budget: %v", m["thinking"])
+	if th, _ := m["thinking"].(map[string]any); th["type"] != "disabled" || th["budget_tokens"] != nil {
+		t.Errorf("effort none must send thinking disabled: %v", m["thinking"])
 	}
 	if m["temperature"] != 0.5 {
-		t.Errorf("sampling controls must survive zero budget: %v", m["temperature"])
+		t.Errorf("sampling controls must survive effort none: %v", m["temperature"])
 	}
 
 	// dynamic "auto" has no Anthropic sentinel: omitted, sampling kept.
@@ -310,20 +301,87 @@ func TestChatCompletionsThinkingNoneAndAuto(t *testing.T) {
 	}
 }
 
-// F6 regression: with ZeroAllowed AND Min>0, effort "none" must stay at the
-// zero off-sentinel — the Min clamp must not silently re-enable thinking
-// (FR-005).
+// F6 regression: with ZeroAllowed AND Min>0, effort "none" must stay off —
+// the Min clamp must not silently re-enable thinking (FR-005).
 func TestChatCompletionsThinkingNoneIgnoresMin(t *testing.T) {
 	ts := &pluginapi.ThinkingSupport{ZeroAllowed: true, Min: 2048}
 	m, eErr := chatReqTS(t, ts, `{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"none","temperature":0.5,"top_p":0.9}`)
 	if eErr != nil {
 		t.Fatalf("unexpected error: %v", eErr)
 	}
-	if _, ok := m["thinking"]; ok {
-		t.Errorf("effort none must not produce a thinking block despite Min: %v", m["thinking"])
+	if th, _ := m["thinking"].(map[string]any); th["type"] != "disabled" {
+		t.Errorf("effort none must stay disabled despite Min: %v", m["thinking"])
 	}
 	if m["temperature"] != 0.5 || m["top_p"] != 0.9 {
 		t.Errorf("sampling controls must survive effort none: temperature=%v top_p=%v", m["temperature"], m["top_p"])
+	}
+}
+
+// Models that declare effort levels take effort as a level: adaptive thinking
+// plus output_config.effort, never the legacy enabled budget (which current
+// Claude models reject), clamped to the nearest declared level.
+func TestChatCompletionsAdaptiveEffort(t *testing.T) {
+	claude := &pluginapi.ThinkingSupport{ZeroAllowed: true, Levels: []string{"low", "medium", "high", "xhigh", "max"}}
+	hybrid := &pluginapi.ThinkingSupport{ZeroAllowed: true, Max: 262144, Levels: []string{"low", "medium", "xhigh"}}
+	optOff := &pluginapi.ThinkingSupport{Levels: []string{"none", "high"}} // ZeroAllowed unset on purpose
+	for _, tc := range []struct {
+		name, effort string
+		ts           *pluginapi.ThinkingSupport
+		wantType     string
+		wantEffort   any // nil means output_config absent
+	}{
+		{"declared level", "low", claude, "adaptive", "low"},
+		{"top level", "max", claude, "adaptive", "max"},
+		{"hybrid still adaptive", "medium", hybrid, "adaptive", "medium"},
+		{"undeclared clamps to nearest", "high", hybrid, "adaptive", "medium"},
+		{"minimal clamps up", "minimal", claude, "adaptive", "low"},
+		{"auto is bare adaptive", "auto", claude, "adaptive", nil},
+		{"none switches off", "none", claude, "disabled", nil},
+		{"declared none switches off", "none", optOff, "disabled", nil},
+		{"clamp landing on none switches off", "minimal", optOff, "disabled", nil},
+	} {
+		m, eErr := chatReqTS(t, tc.ts, `{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"`+tc.effort+`","temperature":0.5}`)
+		if eErr != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, eErr)
+		}
+		th, _ := m["thinking"].(map[string]any)
+		if th["type"] != tc.wantType || th["budget_tokens"] != nil {
+			t.Errorf("%s: thinking = %v, want type %q without budget", tc.name, m["thinking"], tc.wantType)
+		}
+		var gotEffort any
+		if oc, ok := m["output_config"].(map[string]any); ok {
+			gotEffort = oc["effort"]
+		}
+		if gotEffort != tc.wantEffort {
+			t.Errorf("%s: output_config.effort = %v, want %v", tc.name, gotEffort, tc.wantEffort)
+		}
+		_, hasTemp := m["temperature"]
+		if wantTemp := tc.wantType == "disabled"; hasTemp != wantTemp {
+			t.Errorf("%s: temperature present = %v, want %v", tc.name, hasTemp, wantTemp)
+		}
+		if m["max_tokens"] != float64(4096) {
+			t.Errorf("%s: adaptive must not inflate max_tokens: %v", tc.name, m["max_tokens"])
+		}
+	}
+
+	// The Responses source takes the same path (reasoning.effort).
+	out, eErr := BuildRequest("claude", "openai-response", []byte(`{"input":"hi","reasoning":{"effort":"high"}}`), claude)
+	if eErr != nil {
+		t.Fatalf("responses source: unexpected error: %v", eErr)
+	}
+	rm := decodeReq(t, out)
+	if th, _ := rm["thinking"].(map[string]any); th["type"] != "adaptive" ||
+		rm["output_config"].(map[string]any)["effort"] != "high" {
+		t.Errorf("responses source: thinking=%v output_config=%v", rm["thinking"], rm["output_config"])
+	}
+
+	// Unknown effort values are omitted, not guessed.
+	m, eErr := chatReqTS(t, claude, `{"messages":[{"role":"user","content":"a"}],"reasoning_effort":"turbo"}`)
+	if eErr != nil {
+		t.Fatalf("unknown effort: unexpected error: %v", eErr)
+	}
+	if m["thinking"] != nil || m["output_config"] != nil {
+		t.Errorf("unknown effort must omit thinking controls: %v / %v", m["thinking"], m["output_config"])
 	}
 }
 
