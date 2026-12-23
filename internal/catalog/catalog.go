@@ -38,6 +38,9 @@ const (
 	RouteChatCompletions Route = "chat-completions"
 	RouteMessages        Route = "messages"
 	RouteResponses       Route = "responses"
+	// RouteGemini is chosen by the client format, never by the catalog or an
+	// override: OpenCode Go accepts Gemini requests for models of any route.
+	RouteGemini Route = "gemini"
 )
 
 // EndpointPath returns the upstream endpoint path for the route (FR-004).

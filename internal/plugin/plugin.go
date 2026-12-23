@@ -215,6 +215,11 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Description: "Upstream base URL (default: https://opencode.ai/zen/go/v1).",
 		},
 		{
+			Name:        "gemini-base-url",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Upstream for Gemini-format requests. Required for them when base-url is custom.",
+		},
+		{
 			Name:        "catalog-url",
 			Type:        pluginapi.ConfigFieldTypeString,
 			Description: "Optional catalog discovery URL (default: {base-url}/models).",
@@ -258,7 +263,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 }
 
 func registrationEnvelope() []byte {
-	formats := []string{"openai", "claude", "openai-response"}
+	formats := []string{"openai", "claude", "openai-response", "gemini"}
 	return okEnvelope(registrationResult{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{

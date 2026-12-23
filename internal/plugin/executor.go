@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
 	"opencode-go-cliproxyapi/internal/adapter/chatcompletions"
+	"opencode-go-cliproxyapi/internal/adapter/gemini"
 	"opencode-go-cliproxyapi/internal/adapter/messages"
 	"opencode-go-cliproxyapi/internal/adapter/responses"
 	"opencode-go-cliproxyapi/internal/adapter/shared"
@@ -75,7 +76,20 @@ func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []b
 			StatusCode: http.StatusNotFound,
 		})
 	}
+	if req.SourceFormat == gemini.Format {
+		if cfg.GeminiBaseURL == "" {
+			return nil, classEnvelope(errclass.Translation("Gemini requests need gemini-base-url when base-url is custom"))
+		}
+		rec.Protocol = catalog.RouteGemini
+	}
 	return &resolvedExecution{cfg: cfg, rec: rec, key: key, tools: *shared.NewResponseTools()}, nil
+}
+
+func (r *resolvedExecution) upstreamURL(stream bool) string {
+	if r.rec.Protocol == catalog.RouteGemini {
+		return gemini.URL(r.cfg.GeminiBaseURL, r.rec.UpstreamID, stream)
+	}
+	return catalog.JoinUpstreamURL(r.cfg.BaseURL, r.rec.EndpointPath)
 }
 
 // handleExecute implements executor.execute (non-stream). Stream-flagged
@@ -103,7 +117,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := res.upstreamURL(false)
 	debugTrace("executor resolved public_model=%s upstream_model=%s route=%s url=%s key_count=%d", req.Model, res.rec.UpstreamID, res.rec.Protocol, url, len(res.cfg.APIKeys))
 	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
@@ -141,6 +155,8 @@ func buildUpstreamRequest(route catalog.Route, upstreamModel, sourceFormat strin
 		return messages.BuildRequest(upstreamModel, sourceFormat, sourceBody, ts, tools...)
 	case catalog.RouteResponses:
 		return responses.BuildRequest(upstreamModel, sourceFormat, sourceBody, ts, tools...)
+	case catalog.RouteGemini:
+		return sourceBody, nil // the model is in the URL
 	}
 	return nil, errclass.Translation("unsupported route")
 }
@@ -150,7 +166,7 @@ func upstreamAuthHeaders(route catalog.Route, key, sessionID string) http.Header
 	if route == catalog.RouteMessages {
 		h = messages.AuthHeaders(key)
 	} else {
-		// Chat Completions and Responses endpoints are OpenAI-style bearer.
+		// The other endpoints, Gemini included, take a bearer key.
 		h = chatcompletions.AuthHeaders(key)
 	}
 	h.Set("x-opencode-session", sessionID)
@@ -282,6 +298,12 @@ func deriveOpenCodeSessionID(sourceFormat string, originalRequest []byte) (strin
 				return "", eErr
 			}
 		}
+	case gemini.Format:
+		text, eErr := gemini.InitialUserContent(originalRequest)
+		if eErr != nil {
+			return "", eErr
+		}
+		content.WriteString(text)
 	default:
 		return "", shared.UnsupportedFormat(sourceFormat, "OpenCode Go session derivation")
 	}
@@ -302,6 +324,8 @@ func convertNonStream(route catalog.Route, sourceFormat string, status int, body
 		return messages.ConvertNonStreamResponse(sourceFormat, status, body, tools...)
 	case catalog.RouteResponses:
 		return responses.ConvertNonStreamResponse(sourceFormat, status, body, tools...)
+	case catalog.RouteGemini:
+		return gemini.ConvertNonStreamResponse(status, body)
 	}
 	return nil, errclass.Translation("unsupported route")
 }
@@ -325,6 +349,7 @@ type streamConverter interface {
 var (
 	_ interface{ Flush() [][]byte } = (*chatcompletions.StreamConverter)(nil)
 	_ interface{ Flush() [][]byte } = (*messages.StreamConverter)(nil)
+	_ interface{ Flush() [][]byte } = (*gemini.StreamConverter)(nil)
 )
 
 func newStreamConverter(route catalog.Route, sourceFormat string, tools ...*shared.ResponseTools) streamConverter {
@@ -333,6 +358,8 @@ func newStreamConverter(route catalog.Route, sourceFormat string, tools ...*shar
 		return messages.NewStreamConverter(sourceFormat, tools...)
 	case catalog.RouteResponses:
 		return responses.NewStreamConverter(sourceFormat, tools...)
+	case catalog.RouteGemini:
+		return gemini.NewStreamConverter()
 	}
 	return chatcompletions.NewStreamConverter(sourceFormat, tools...)
 }
@@ -370,7 +397,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := res.upstreamURL(true)
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
 	defer cancel()

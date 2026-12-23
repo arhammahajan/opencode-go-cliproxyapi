@@ -16,6 +16,7 @@ import (
 // Defaults (spec 04 §2/§4).
 const (
 	DefaultBaseURL          = "https://opencode.ai/zen/go/v1"
+	DefaultGeminiBaseURL    = "https://opencode.ai/inference/go/google/v1beta"
 	DefaultModelPrefix      = "opencode-go"
 	DefaultRefreshInterval  = 15 * time.Minute
 	DefaultRequestTimeout   = 5 * time.Minute
@@ -49,7 +50,11 @@ type RouteOverride struct {
 }
 
 type Config struct {
-	BaseURL          string
+	BaseURL string
+	// GeminiBaseURL serves Gemini-format requests. It is empty when base-url
+	// is custom and no gemini-base-url is set: the key must not go to a host
+	// the operator did not choose.
+	GeminiBaseURL    string
 	CatalogURL       string
 	ModelPrefix      ModelPrefix
 	APIKeys          []APIKey
@@ -66,6 +71,7 @@ type Config struct {
 // Unknown fields are ignored (host may pass extra keys).
 type rawConfig struct {
 	BaseURL          *string                  `yaml:"base-url"`
+	GeminiBaseURL    *string                  `yaml:"gemini-base-url"`
 	CatalogURL       *string                  `yaml:"catalog-url"`
 	ModelPrefix      rawPrefix                `yaml:"model-prefix"`
 	APIKeys          []rawKey                 `yaml:"api-keys"`
@@ -156,6 +162,15 @@ func Load(yamlBytes []byte) (Config, error) {
 		c.CatalogURL = strings.TrimRight(*raw.CatalogURL, "/")
 	} else {
 		c.CatalogURL = strings.TrimRight(c.BaseURL, "/") + "/models"
+	}
+	switch {
+	case raw.GeminiBaseURL != nil:
+		c.GeminiBaseURL = strings.TrimRight(*raw.GeminiBaseURL, "/")
+		if err := validateURL("gemini-base-url", c.GeminiBaseURL, c.AllowHTTP); err != nil {
+			return Config{}, err
+		}
+	case strings.TrimRight(c.BaseURL, "/") == DefaultBaseURL:
+		c.GeminiBaseURL = DefaultGeminiBaseURL
 	}
 	if err := c.validate(); err != nil {
 		return Config{}, err

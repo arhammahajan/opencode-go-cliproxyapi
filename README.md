@@ -71,6 +71,10 @@ plugins:
       # Upstream base URL (default: "https://opencode.ai/zen/go/v1")
       base-url: "https://opencode.ai/zen/go/v1"
 
+      # Upstream for Gemini-format requests (default with the default base-url:
+      # "https://opencode.ai/inference/go/google/v1beta")
+      # gemini-base-url: "https://opencode.ai/inference/go/google/v1beta"
+
       # Optional catalog endpoint override (default: "{base-url}/models")
       # catalog-url: "https://opencode.ai/zen/go/v1/models"
 
@@ -115,6 +119,7 @@ plugins:
 |---|---|---|---|
 | `api-keys` | `[]object` | *(Required)* | List of API keys (`- value: "..."`, optional `name: "Personal"`). Supports `${ENV_VAR}` expansion. Duplicates and empty values are rejected. |
 | `base-url` | `string` | `https://opencode.ai/zen/go/v1` | Upstream base URL. Must be valid HTTPS (or HTTP if `allow-http: true`) without query parameters, fragments, or userinfo. |
+| `gemini-base-url` | `string` | `https://opencode.ai/inference/go/google/v1beta` | Upstream for Gemini-format requests (`generateContent`, `streamGenerateContent`), which are forwarded unchanged for every model. Required for them when `base-url` is custom. |
 | `catalog-url` | `string` | `{base-url}/models` | Full URL for catalog discovery. Defaults to `{base-url}/models`. |
 | `model-prefix.enabled` | `bool` | `true` | When `true`, client-facing model names use `<prefix>/<model>`. When `false`, uses bare model IDs. |
 | `model-prefix.value` | `string` | `opencode-go` | Provider prefix string when prefixing is enabled. |
