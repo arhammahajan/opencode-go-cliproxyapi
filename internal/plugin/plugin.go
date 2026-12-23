@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -37,14 +38,28 @@ const githubRepoURL = "https://github.com/massiveits/opencode-go-cliproxyapi"
 // registerRefreshTimeout bounds ONLY the synchronous initial/reconfigure
 // refreshOnce so a slow catalog cannot block host startup/reconfigure for a
 // full request-timeout (default 15m). On expiry registration proceeds per
-// FR-002 empty/stale semantics; the ticker retries at refresh-interval with
-// the full request-timeout.
+// FR-002 empty/stale semantics; the refresh loop retries with the full
+// request-timeout, soon if the catalog is empty.
 const registerRefreshTimeout = 10 * time.Second
+
+// Retry delays while the catalog is empty after a failed refresh, such as when
+// the host starts before the network is up. Waiting a full refresh-interval
+// would leave every model unroutable for that long.
+const (
+	emptyCatalogRetryMin = 2 * time.Second
+	emptyCatalogRetryMax = time.Minute
+)
+
+// authCatalogField is the auth record field publishCatalog changes to make the
+// host read this plugin's models again.
+const authCatalogField = "catalog_updated_at"
 
 // Manager owns dispatcher state (config snapshot, catalog manager, refresh
 // loop) and routes every RPC method. Safe for concurrent HandleCall use.
 type Manager struct {
 	bridge *HostBridge // immutable after NewManager
+
+	retryMin, retryMax time.Duration // empty catalog retry delays; set before use
 
 	// lifeMu serializes whole register/reconfigure/shutdown sequences so
 	// their stop-wait-install steps cannot interleave into orphaned tickers.
@@ -61,7 +76,7 @@ type Manager struct {
 
 // NewManager returns a dispatcher whose outbound traffic flows through bridge.
 func NewManager(bridge *HostBridge) *Manager {
-	return &Manager{bridge: bridge}
+	return &Manager{bridge: bridge, retryMin: emptyCatalogRetryMin, retryMax: emptyCatalogRetryMax}
 }
 
 // HandleCall dispatches one RPC method and returns envelope bytes. Handler
@@ -325,7 +340,7 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 	interval := cfg.Catalog.RefreshInterval
 	m.mu.Unlock()
 
-	m.startRefreshLoop(cfg, mgr, interval, stop, done)
+	m.startRefreshLoop(cfg, mgr, interval, refreshErr != nil, stop, done)
 	return registrationEnvelope(), nil
 }
 
@@ -477,7 +492,21 @@ func (m *Manager) handleShutdown() ([]byte, error) {
 // caller-supplied stop/done pair (already stored under m.mu) and the served
 // catalog manager. The loop captures its own cfg/mgr/bridge snapshot so
 // it never contends on m.mu; reconfigure swaps state and restarts the loop.
-func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, interval time.Duration, stop, done chan struct{}) {
+// failed reports whether the lifecycle refresh failed.
+func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, interval time.Duration, failed bool, stop, done chan struct{}) {
+	// The host reads the models itself after a lifecycle call, so only later
+	// changes need publishing.
+	published := catalogFingerprint(mgr)
+	retry := m.retryMin
+	nextDelay := func(soon bool) time.Duration {
+		if !soon {
+			retry = m.retryMin
+			return interval
+		}
+		delay := min(retry, interval)
+		retry = min(retry*2, m.retryMax)
+		return delay
+	}
 	// F4: tick refresh contexts derive from stopCtx so close(stop) aborts
 	// an in-flight Refresh immediately instead of leaving lifeMu held until
 	// the old config's request-timeout expires. The watcher goroutine is
@@ -489,15 +518,16 @@ func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, inte
 		cancel()
 	}()
 	go func() {
-		ticker := time.NewTicker(interval)
+		timer := time.NewTimer(nextDelay(failed && len(mgr.Models()) == 0))
 		defer close(done)
-		defer ticker.Stop()
+		defer timer.Stop()
 		defer cancel()
 		for {
 			select {
 			case <-stop:
 				return
-			case <-ticker.C:
+			case <-timer.C:
+				soon := false
 				func() {
 					defer func() {
 						// CGO bridge calls can panic; a tick must never
@@ -506,11 +536,87 @@ func (m *Manager) startRefreshLoop(cfg config.Config, mgr *catalog.Manager, inte
 							_ = m.bridge.Log("error", "catalog refresh panicked", nil)
 						}
 					}()
-					refreshOnce(stopCtx, mgr, m.bridge, cfg.RequestTimeout, cfg)
+					if refreshOnce(stopCtx, mgr, m.bridge, cfg.RequestTimeout, cfg) != nil {
+						soon = len(mgr.Models()) == 0
+						return
+					}
+					current := catalogFingerprint(mgr)
+					if current == published {
+						return
+					}
+					if err := m.publishCatalog(stopCtx); err != nil {
+						_ = m.bridge.Log("warn", "catalog publish failed: "+err.Error(), nil)
+						soon = true
+						return
+					}
+					published = current
 				}()
+				timer.Reset(nextDelay(soon))
 			}
 		}
 	}()
+}
+
+// catalogFingerprint identifies the served models regardless of their order.
+func catalogFingerprint(mgr *catalog.Manager) string {
+	models := mgr.Models()
+	lines := make([]string, 0, len(models))
+	for _, rec := range models {
+		line, _ := json.Marshal(rec)
+		lines = append(lines, string(line))
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
+}
+
+// publishCatalog makes the host read this plugin's models again. The host ABI
+// has no call for that, but the host re-reads a credential's models when its
+// auth record changes. Only authCatalogField changes; every other field,
+// including host-managed ones, is written back as it was read. A timestamp is
+// used because the host skips records whose content did not change, and a
+// recovered catalog is often the same as before the restart.
+func (m *Manager) publishCatalog(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, registerRefreshTimeout)
+	defer cancel()
+	entries, err := m.bridge.AuthList(ctx)
+	if err != nil {
+		return fmt.Errorf("list auth records: %w", err)
+	}
+	stamp, err := json.Marshal(time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("build auth record")
+	}
+	var firstErr error
+	keep := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, entry := range entries {
+		if (entry.Provider != ProviderID && entry.Type != ProviderID) || entry.Name == "" || !filepath.IsAbs(entry.Path) {
+			continue
+		}
+		raw, err := os.ReadFile(entry.Path)
+		if err != nil {
+			keep(fmt.Errorf("cannot read plugin auth record"))
+			continue
+		}
+		var record map[string]json.RawMessage
+		if json.Unmarshal(raw, &record) != nil || len(record["api_key"]) == 0 {
+			keep(fmt.Errorf("plugin auth record is invalid"))
+			continue
+		}
+		record[authCatalogField] = stamp
+		updated, err := json.Marshal(record)
+		if err != nil {
+			keep(fmt.Errorf("build auth record"))
+			continue
+		}
+		if err := m.bridge.AuthSave(ctx, pluginapi.HostAuthSaveRequest{Name: entry.Name, JSON: updated}); err != nil {
+			keep(err)
+		}
+	}
+	return firstErr
 }
 
 // closeStop signals a running loop to exit and clears the stop/done pair.

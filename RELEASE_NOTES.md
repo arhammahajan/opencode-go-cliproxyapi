@@ -2,6 +2,7 @@
 
 ### Changes
 
+- Recover from starting without a network: an empty catalog is retried after 2 seconds, backing off to 1 minute, instead of after a full `refresh-interval`. CLIProxyAPI is now told when the catalog changes, so recovered and newly added models become routable without a restart.
 - Restore namespaced tool identity on the native Responses passthrough path: flattened wire names such as `mcp__cua_repl__js` now come back as leaf name plus `namespace` on non-streaming outputs, `response.output_item.added`/`.done`, `response.function_call_arguments.done`, and the terminal `response.completed` output, so Codex can dispatch them instead of rejecting with `unsupported call`.
 
 ## Upgrade Notes

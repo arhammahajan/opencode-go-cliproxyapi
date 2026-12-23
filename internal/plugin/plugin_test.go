@@ -213,7 +213,7 @@ func installFastLoop(t *testing.T, m *Manager, yamlText string) {
 	stop, done := make(chan struct{}), make(chan struct{})
 	m.stop, m.done = stop, done
 	m.mu.Unlock()
-	m.startRefreshLoop(cfg, mgr, 5*time.Millisecond, stop, done)
+	m.startRefreshLoop(cfg, mgr, 5*time.Millisecond, false, stop, done)
 }
 
 // manualTick runs one tick body (refreshOnce) over the currently served
